@@ -507,8 +507,8 @@ try { parsed = raw && raw !== '{}' ? JSON.parse(raw) : null; } catch (e) { parse
 var state = normalize(parsed);
 var publishedRev = state.rev;
 var publishedJSON = JSON.stringify(state);
-var prefs = Object.assign({ zoom: 'm', showLeaders: true, clock: '' }, store.get('bcp-prefs') || {});
-var ui = { view: 'overview', editing: false, canEdit: true, canPublish: false, capsKnown: false, mode: 'local', dirty: false, filter: null, publishing: false, staleDraft: null, lastDayAnim: null };
+var prefs = Object.assign({ zoom: 'm', showLeaders: true, clock: '', autoPublish: true }, store.get('bcp-prefs') || {});
+var ui = { view: 'overview', editing: false, canEdit: true, canPublish: false, capsKnown: false, mode: 'local', dirty: false, filter: null, publishing: false, pending: false, userChanged: false, staleDraft: null, lastDayAnim: null };
 var hist = { past: [], future: [] };
 var artifactNS = null;
 
@@ -557,7 +557,7 @@ function pushHistory(before) {
   if (before === snapshot()) return;
   hist.past.push(before); if (hist.past.length > 80) hist.past.shift(); hist.future = []; markDirty();
 }
-function markDirty() { ui.dirty = snapshot() !== publishedJSON; saveDraft(); }
+function markDirty() { ui.dirty = snapshot() !== publishedJSON; ui.userChanged = true; saveDraft(); scheduleAuto(); }
 function saveDraft() {
   if (snapshot() === publishedJSON) { store.del('bcp-draft'); return; }
   store.set('bcp-draft', { base: publishedRev, savedAt: Date.now(), state: state });
@@ -645,11 +645,13 @@ function renderHeader() {
     acts += '<button class="btn icon" type="button" data-act="prefs" aria-label="View options">' + icon('sliders') + '</button>';
   }
   if (ui.canEdit) {
-    if (ui.dirty || ui.editing) {
+    var saving = ui.canPublish && (ui.publishing || ui.pending);
+    if (saving) acts += '<span class="status" role="status"><span class="dot"></span>Saving…</span>';
+    else if (ui.dirty || ui.editing) {
       acts += '<span class="status' + (ui.dirty ? '' : ' ok') + '" role="status"><span class="dot"></span>' +
-        (ui.dirty ? (ui.canPublish ? 'Not published yet' : 'Your copy') : (ui.canPublish ? 'Up to date' : 'Same as shared')) + '</span>';
+        (ui.dirty ? (ui.canPublish ? 'Not saved for everyone' : 'Your copy') : (ui.canPublish ? 'Saved for everyone' : 'Same as shared')) + '</span>';
     }
-    if (ui.dirty) acts += ui.canPublish
+    if (ui.dirty && !saving) acts += ui.canPublish
       ? '<button class="btn sand" type="button" data-act="publish"' + (ui.publishing ? ' disabled' : '') + '>' + icon('upload') + (ui.publishing ? 'Publishing…' : 'Publish') + '</button>'
       : '<button class="btn sand" type="button" data-act="send">' + icon('upload') + 'Send changes</button>';
     acts += ui.editing
@@ -685,8 +687,8 @@ function renderTabs() {
 function renderBanners() {
   var h = '';
   if (ui.staleDraft) {
-    h += '<div class="notice" role="status"><b>Draft</b><span class="grow">You have unpublished changes from ' + esc(new Date(ui.staleDraft.savedAt).toLocaleString('en-AU', { weekday: 'short', hour: 'numeric', minute: '2-digit' })) + ', made before the latest published version.</span>' +
-      '<button class="btn" type="button" data-act="restore-draft">Restore</button><button class="btn" type="button" data-act="discard-draft">Discard</button></div>';
+    h += '<div class="notice" role="status"><b>Not saved</b><span class="grow">Your changes from ' + esc(new Date(ui.staleDraft.savedAt).toLocaleString('en-AU', { weekday: 'short', hour: 'numeric', minute: '2-digit' })) + ' weren’t saved before someone else updated the program.</span>' +
+      '<button class="btn" type="button" data-act="restore-draft">Restore mine</button><button class="btn" type="button" data-act="discard-draft">Keep current</button></div>';
   }
   if (ui.capsKnown && !ui.canPublish && ui.dirty) {
     h += '<div class="notice" role="status"><b>Your copy</b><span class="grow">You’re seeing your own edited version, saved on this device. Everyone else still sees the shared program until the organiser loads your changes.</span>' +
@@ -852,7 +854,7 @@ function setView(v, dir) {
   }
   ui.view = v;
   try { location.replace('#' + (v === 'overview' ? 'overview' : 'day-' + v)); } catch (e) {}
-  renderTabs(); renderView(anim);
+  renderTabs(); renderView(anim); savePos();
   var v2 = $('#view'); if (anim === 'fade' && v2.firstElementChild) v2.firstElementChild.classList.add('anim-fade');
   var tabs = $('#tabs'); if (tabs && tabs.getBoundingClientRect().top < 0) window.scrollTo({ top: 0 });
 }
@@ -1043,16 +1045,18 @@ function openSettings() {
     '<label class="fld">Time format<select id="s-clock"><option value="12"' + (s.clock !== '24' ? ' selected' : '') + '>12-hour (9:30am)</option><option value="24"' + (s.clock === '24' ? ' selected' : '') + '>24-hour (09:30)</option></select></label></div></div>' +
     '<div class="sec"><h3>Categories</h3><p class="hint">Colours used for each type of activity.</p><div id="s-cats" style="display:flex;flex-direction:column;gap:10px"></div>' +
     '<div><button class="btn" type="button" id="s-addcat">' + icon('plus') + 'Add category</button></div></div>' +
-    '<div class="sec"><h3>Load changes someone sent you</h3><p class="hint">Anyone can edit their own copy of this program. When someone without edit access sends you their version, paste it here, check it, then publish.</p>' +
+    '<div class="sec"><h3>Load changes someone sent you</h3><p class="hint">Anyone can edit their own copy of this program. When someone without edit access sends you their version, paste it here and load it.' + (autoOn() ? ' It goes live for everyone straight away.' : '') + '</p>' +
     '<label class="fld">Pasted version<textarea id="s-paste" class="mono" rows="3" spellcheck="false" placeholder="Paste the text they sent, starting with CAMP1:"></textarea></label>' +
     '<div><button class="btn primary" type="button" id="s-load">Load this version</button></div></div>' +
-    '<div class="sec"><h3>Who can edit</h3><p class="hint">Everyone with the link can open the editor. People you give edit access to (from the page’s Share menu) can publish straight away. Everyone else keeps their changes on their own device and uses Send changes.</p></div>' +
+    '<div class="sec"><h3>Who can edit</h3><p class="hint">Everyone with the link can open the editor. Changes from people you give edit access to (from the page’s Share menu) go live for everyone straight away. Everyone else keeps their changes on their own device and uses Send changes.</p>' +
+    (ui.canPublish ? '<div class="checks"><label><input type="checkbox" id="s-auto"' + (prefs.autoPublish !== false ? ' checked' : '') + '>Save my changes for everyone as I go</label></div><p class="hint">Turn this off to make several changes first, then press Publish once. This only affects you.</p>' : '') + '</div>' +
     '<div class="sec"><h3>Backup</h3><p class="hint">Copy this program to keep a backup. You can load it again with the box above.</p>' +
     '<label class="fld">This program<textarea id="s-json" class="mono" rows="3" readonly spellcheck="false">Preparing…</textarea></label>' +
     '<div class="picks"><button class="btn" type="button" id="s-copy" disabled>' + icon('copy') + '<span>Copy program</span></button>' +
     '<button class="btn danger" type="button" id="s-clear">' + icon('trash') + 'Clear all activities</button></div></div>';
   openDialog(sheet('Program settings', body, '<p class="hint" style="flex:1">Changes appear behind this panel as you type.</p><button class="btn primary" type="button" data-close>Done</button>'), function () { pushHistory(before); renderAll(); });
   packState(state).then(function (code) { var j = $('#s-json'); if (!j) return; j.value = code; $('#s-copy').disabled = false; });
+  if ($('#s-auto')) $('#s-auto').addEventListener('change', function () { prefs.autoPublish = this.checked; store.set('bcp-prefs', prefs); });
   bindLive({
     's-name': function (v) { state.camp.name = v; }, 's-sub': function (v) { state.camp.subtitle = v; },
     's-aud': function (v) { state.camp.audience = v; }, 's-venue': function (v) { state.camp.venue = v; },
@@ -1106,7 +1110,7 @@ function openSettings() {
       if (!data || !data.camp || !Array.isArray(data.items)) { toast('That text is missing the camp details or activities.'); return; }
       var keepRev = state.rev; state = normalize(data); state.rev = keepRev; state.isExample = false;
       closeDialog();
-      toast('Loaded their version. Check it, then publish.', { label: 'Undo', fn: undo });
+      toast(autoOn() ? 'Loaded their version. Saving it for everyone…' : (ui.canPublish ? 'Loaded their version. Check it, then publish.' : 'Loaded their version as your copy.'), { label: 'Undo', fn: undo });
     }, function () { toast('That text isn’t a program version. Ask them to copy it again with Send changes, and paste all of it.'); });
   });
   var armed = false;
@@ -1164,34 +1168,69 @@ function buildDocument(s) {
     '<' + SC + ' type="application/json" id="camp-data">' + data + '</' + SC + '>\n' +
     '<' + SC + ' id="app-js">' + JS_SRC + '</' + SC + '>\n' + SKEL_CLOSE;
 }
-function publish() {
+function publish(auto) {
   if (ui.publishing) return;
-  if (!ui.canPublish || !artifactNS) { openSendChanges(); return; }
+  clearTimeout(autoTimer); ui.pending = false;
+  if (!ui.canPublish || !artifactNS) { renderHeader(); if (!auto) openSendChanges(); return; }
   var next = clone(state);
   next.rev = uid() + Date.now().toString(36); next.publishedAt = new Date().toISOString(); next.isExample = false;
   ui.publishing = true; renderHeader();
-  sess.set('bcp-ui', { editing: ui.editing, view: ui.view, published: true });
+  // Publishing reloads this view: keep the editor's place and undo history for after the reload.
+  var h = { past: hist.past.slice(-25), future: hist.future.slice(-25) };
+  sess.set('bcp-ui', { editing: ui.editing, view: ui.view, published: true, auto: !!auto, hist: h, pos: scrollPos() });
   var draft = { base: publishedRev, savedAt: Date.now(), state: state };
   store.del('bcp-draft');
   var tries = 0;
   function attempt() {
     artifactNS.publish(buildDocument(next)).then(function () {
-      toast('Published. Everyone with the link now sees this version.');
+      if (!auto) toast('Published. Everyone with the link now sees this version.');
     }, function (err) {
       var code = err && err.code;
-      if (code === 'conflict') { store.set('bcp-draft', draft); toast('Someone else published first. Loading their version; your changes are kept as a draft.'); return; }
+      if (code === 'conflict') { store.set('bcp-draft', draft); toast('Someone else saved at the same moment. Loading their version; yours is kept so you can restore it.'); return; }
       store.set('bcp-draft', draft); sess.del('bcp-ui');
       ui.publishing = false;
       if (code === 'not_writer' || code === 'not_granted' || code === 'consent_required' || code === 'capability_disabled' || code === 'capability_removed' || code === 'not_declared') {
         ui.canPublish = false; ui.mode = 'local'; artifactNS = null; renderAll(); toast('You don’t have edit access to the shared page, so this is your own copy. Use Send changes to share it.');
-      } else if (code === 'rate_limited') { renderHeader(); toast('Publishing is busy. Wait a minute, then publish again.'); }
-      else if (code === 'too_large') { renderHeader(); toast('The program is too large to publish. Remove some long notes and try again.'); }
+      } else if (code === 'rate_limited') { autoHoldUntil = Date.now() + 60000; renderHeader(); toast(auto ? 'Saving is busy. Your changes will save in about a minute.' : 'Publishing is busy. Wait a minute, then publish again.'); if (auto) scheduleAuto(61000); }
+      else if (code === 'too_large') { renderHeader(); toast('The program is too large to save. Remove some long notes and try again.'); }
       else if ((code === 'upstream_error' || !code) && tries < 1) { tries++; ui.publishing = true; setTimeout(attempt, 700 + Math.random() * 900); }
-      else { renderHeader(); toast('Publishing didn’t go through. Your changes are safe on this device; try again.'); }
+      else { renderHeader(); toast('Saving didn’t go through. Your changes are safe on this device; press Publish to try again.'); }
     });
   }
   attempt();
 }
+
+/* ---------- live saving: editors' changes go out on their own ---------- */
+var autoTimer = null, autoHoldUntil = 0, AUTO_DELAY = 1800;
+function autoOn() { return !!(ui.canPublish && artifactNS && prefs.autoPublish !== false); }
+function autoBusy() { return !!(pending || drag || resize || dlg.open || ui.publishing); }
+function scheduleAuto(delay) {
+  clearTimeout(autoTimer);
+  if (!autoOn() || !ui.dirty) { ui.pending = false; return; }
+  ui.pending = true;
+  autoTimer = setTimeout(function () {
+    if (!autoOn() || !ui.dirty) { ui.pending = false; renderHeader(); return; }
+    if (autoBusy() || Date.now() < autoHoldUntil) { scheduleAuto(Math.max(700, autoHoldUntil - Date.now())); return; }
+    publish(true);
+  }, delay == null ? AUTO_DELAY : delay);
+}
+function flushAuto() { if (ui.pending && !ui.publishing && !drag && !resize && Date.now() >= autoHoldUntil) publish(true); }
+dlg.addEventListener('close', function () { if (ui.pending) scheduleAuto(700); });
+document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') { savePos(); flushAuto(); } });
+
+/* where each viewer is, so a reload to a newer version lands them in the same place */
+function scrollPos() { var gw = $('#gw'); return { y: window.scrollY || 0, gw: gw ? [gw.scrollLeft, gw.scrollTop] : null }; }
+function savePos() { sess.set('bcp-pos', { view: ui.view, editing: ui.editing, rev: publishedRev, ts: Date.now(), pos: scrollPos() }); }
+function restoreScroll(p) {
+  if (!p) return;
+  var gw = $('#gw'); if (gw && p.gw) { gw.scrollLeft = p.gw[0]; gw.scrollTop = p.gw[1]; }
+  if (p.y) window.scrollTo(0, p.y);
+}
+var posTimer = null;
+function savePosSoon() { clearTimeout(posTimer); posTimer = setTimeout(savePos, 250); }
+window.addEventListener('scroll', savePosSoon, { passive: true });
+app.addEventListener('scroll', function (e) { if (e.target && e.target.id === 'gw') savePosSoon(); }, { capture: true, passive: true });
+window.addEventListener('pagehide', savePos);
 
 /* ---------- capabilities ---------- */
 function applyDraft() {
@@ -1201,13 +1240,16 @@ function applyDraft() {
     if (JSON.stringify(d.state) !== publishedJSON) { state = normalize(d.state); ui.dirty = true; }
   } else ui.staleDraft = d;
 }
-function initCaps() {
+function initCaps(flags, pos) {
   var C = window.claude;
-  var flags = sess.get('bcp-ui'); sess.del('bcp-ui');
   function done(art) {
     ui.capsKnown = true;
-    if (art) { ui.canPublish = true; ui.mode = 'artifact'; artifactNS = art; if (flags && flags.editing) ui.editing = true; }
+    if (art) { ui.canPublish = true; ui.mode = 'artifact'; artifactNS = art; }
+    if ((flags && flags.editing) || (!flags && pos && pos.editing)) ui.editing = true;
     renderAll();
+    restoreScroll(flags ? flags.pos : pos && pos.pos);
+    if (art && ui.userChanged && ui.dirty) scheduleAuto();
+    savePos();
   }
   if (!C || typeof C.use !== 'function') { done(null); return; }
   Promise.all([C.use('user').catch(function () { return null; }), C.use('artifact').catch(function () { return null; })]).then(function (r) {
@@ -1220,7 +1262,7 @@ function initCaps() {
 function openSendChanges() {
   var body =
     '<p style="margin:0">Only people with edit access can update the program everyone sees. Send your version to the camp organiser and they can load it in one step.</p>' +
-    '<ol class="steps"><li>Copy your version below.</li><li>Send it to the organiser by text, email or chat.</li><li>They choose <b>Edit program</b>, then <b>Settings</b>, paste it under <b>Load changes someone sent you</b>, and publish.</li></ol>' +
+    '<ol class="steps"><li>Copy your version below.</li><li>Send it to the organiser by text, email or chat.</li><li>They choose <b>Edit program</b>, then <b>Settings</b>, and paste it under <b>Load changes someone sent you</b>. It goes live straight away.</li></ol>' +
     '<label class="fld">Your version<textarea id="x-data" class="mono" rows="4" readonly spellcheck="false">Preparing…</textarea></label>' +
     '<p class="hint">Want to change the shared program yourself? Ask the organiser to give you edit access from the page’s Share menu.</p>';
   openDialog(sheet('Send your changes', body,
@@ -1465,9 +1507,14 @@ app.addEventListener('click', function (e) {
     var act = a.dataset.act;
     if (act === 'edit') {
       ui.editing = true; if (window.innerWidth <= 720 && ui.view === 'overview') ui.view = campDays()[Math.max(0, campDays().indexOf(todayISO()))]; renderAll();
-      toast(ui.canPublish ? 'Editing. Drag activities to move them, or tap one to change it.' : 'Editing your own copy, saved on this device. When you’re done, use Send changes to pass it to the organiser.');
+      toast(autoOn() ? 'Editing. Your changes save for everyone as you go.' : ui.canPublish ? 'Editing. Drag activities to move them, or tap one to change it.' : 'Editing your own copy, saved on this device. When you’re done, use Send changes to pass it to the organiser.');
+      savePos();
     }
-    else if (act === 'done') { ui.editing = false; renderAll(); if (ui.dirty) toast(ui.canPublish ? 'Your changes are saved here. Publish to share them.' : 'Your copy is saved on this device. Use Send changes to share it.'); }
+    else if (act === 'done') {
+      ui.editing = false; renderAll(); savePos();
+      if (ui.pending) flushAuto();
+      else if (ui.dirty) toast(ui.canPublish ? 'Your changes are saved here. Publish to share them.' : 'Your copy is saved on this device. Use Send changes to share it.');
+    }
     else if (act === 'publish') publish();
     else if (act === 'send') openSendChanges();
     else if (act === 'reset-copy') resetToShared();
@@ -1480,7 +1527,7 @@ app.addEventListener('click', function (e) {
     else if (act === 'add') openItem(null, { date: ui.view });
     else if (act === 'prev-day') stepDay(-1);
     else if (act === 'next-day') stepDay(1);
-    else if (act === 'restore-draft') { var d = ui.staleDraft; ui.staleDraft = null; hist.past.push(snapshot()); state = normalize(d.state); markDirty(); renderAll(); toast('Draft restored. Publish to share it.'); }
+    else if (act === 'restore-draft') { var d = ui.staleDraft; ui.staleDraft = null; hist.past.push(snapshot()); state = normalize(d.state); markDirty(); renderAll(); toast(autoOn() ? 'Your changes are back. Saving them for everyone…' : ui.canPublish ? 'Your changes are back. Publish to share them.' : 'Your copy is back. Use Send changes to share it.'); }
     else if (act === 'discard-draft') { ui.staleDraft = null; store.del('bcp-draft'); renderBanners(); }
     return;
   }
@@ -1541,17 +1588,24 @@ setInterval(function () { if (!drag && !resize && !dlg.open && campDays().indexO
 
 /* ---------- boot ---------- */
 (function boot() {
-  var flags = sess.get('bcp-ui');
+  var flags = sess.get('bcp-ui'); sess.del('bcp-ui');
+  if (flags && !flags.published) flags = null;
+  var pos = sess.get('bcp-pos');
+  if (pos && !(Date.now() - pos.ts < 30 * 60000)) pos = null;
   var fromHash = viewFromHash();
   var t = todayISO(), days = campDays();
-  if (flags && flags.view && (flags.view === 'overview' || days.indexOf(flags.view) >= 0)) ui.view = flags.view;
+  var keep = flags ? flags.view : pos && pos.view;
+  if (keep && (keep === 'overview' || days.indexOf(keep) >= 0)) ui.view = keep;
   else if (fromHash) ui.view = fromHash;
   else if (days.indexOf(t) >= 0) ui.view = t;
   else ui.view = window.innerWidth <= 720 ? days[0] : 'overview';
+  if (flags && flags.hist) { hist.past = flags.hist.past || []; hist.future = flags.hist.future || []; }
   applyDraft();
   if (campDays().indexOf(ui.view) < 0 && ui.view !== 'overview') ui.view = 'overview';
   renderAll();
-  initCaps();
+  restoreScroll(flags ? flags.pos : pos && pos.pos);
+  if (!flags && pos && pos.rev && pos.rev !== publishedRev && !ui.staleDraft) toast('The program was just updated.');
+  initCaps(flags, pos);
 })();
 })();
 </script>
